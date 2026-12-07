@@ -26,7 +26,7 @@ self.__uv$config = {
   sw: "/uv/uv.sw.js",
 };
 
-const DEFAULT_SCRAMJET_CONFIG = {
+const SERIALIZED_SCRAMJET_CONFIG = {
   prefix: "/scramjet/",
   files: {
     wasm: "/scramjet/scramjet.wasm.wasm",
@@ -49,27 +49,34 @@ const DEFAULT_SCRAMJET_CONFIG = {
   },
   siteFlags: {},
   codec: {
+    encode:
+      "(url) => { if (!url) return url; return encodeURIComponent(String(url).split('').map((c, i) => i % 2 ? String.fromCharCode(c.charCodeAt(0) ^ 2) : c).join('')); }",
+    decode:
+      "(url) => { if (!url) return url; return decodeURIComponent(String(url)).split('').map((c, i) => i % 2 ? String.fromCharCode(c.charCodeAt(0) ^ 2) : c).join(''); }",
+  },
+};
+
+self.__scramjet$config = {
+  ...SERIALIZED_SCRAMJET_CONFIG,
+  codec: {
     encode: (url) => {
       if (!url) return url;
       return encodeURIComponent(
         String(url)
           .split("")
-          .map((ch, idx) => (idx % 2 ? String.fromCharCode(ch.charCodeAt(0) ^ 2) : ch))
+          .map((c, i) => (i % 2 ? String.fromCharCode(c.charCodeAt(0) ^ 2) : c))
           .join("")
       );
     },
     decode: (url) => {
       if (!url) return url;
-      const decoded = decodeURIComponent(String(url));
-      return decoded
+      return decodeURIComponent(String(url))
         .split("")
-        .map((ch, idx) => (idx % 2 ? String.fromCharCode(ch.charCodeAt(0) ^ 2) : ch))
+        .map((c, i) => (i % 2 ? String.fromCharCode(c.charCodeAt(0) ^ 2) : c))
         .join("");
     },
   },
 };
-
-self.__scramjet$config = DEFAULT_SCRAMJET_CONFIG;
 
 importScripts("https://cdn.jsdelivr.net/npm/@titaniumnetwork-dev/ultraviolet@3.2.10/dist/uv.sw.js");
 
@@ -80,10 +87,88 @@ try {
   if (typeof $scramjetLoadWorker === "function") {
     const { ScramjetServiceWorker } = $scramjetLoadWorker();
     scramjet = new ScramjetServiceWorker();
-    scramjet.config = DEFAULT_SCRAMJET_CONFIG;
   }
 } catch (err) {
   console.error("Scramjet worker init failed:", err);
+}
+
+function writeDefaultConfig(db, done) {
+  try {
+    const tx = db.transaction("config", "readwrite");
+    tx.objectStore("config").put(SERIALIZED_SCRAMJET_CONFIG, "config");
+    tx.oncomplete = () => {
+      db.close();
+      done();
+    };
+    tx.onerror = () => {
+      db.close();
+      done();
+    };
+  } catch (_) {
+    db.close();
+    done();
+  }
+}
+
+function resetAndSeedScramjetIdb() {
+  return new Promise((resolve) => {
+    try {
+      const delReq = indexedDB.deleteDatabase("$scramjet");
+      delReq.onsuccess = delReq.onerror = delReq.onblocked = () => {
+        const openReq = indexedDB.open("$scramjet", 1);
+        openReq.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains("config")) {
+            db.createObjectStore("config");
+          }
+        };
+        openReq.onsuccess = (e) => writeDefaultConfig(e.target.result, resolve);
+        openReq.onerror = () => resolve();
+      };
+    } catch (_) {
+      resolve();
+    }
+  });
+}
+
+function ensureScramjetIdbConfig() {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open("$scramjet");
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains("config")) {
+          db.createObjectStore("config");
+        }
+      };
+      req.onsuccess = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains("config")) {
+          db.close();
+          resetAndSeedScramjetIdb().then(resolve);
+          return;
+        }
+        const tx = db.transaction("config", "readonly");
+        const getReq = tx.objectStore("config").get("config");
+        getReq.onsuccess = () => {
+          const val = getReq.result;
+          db.close();
+          if (val && val.prefix && val.codec && typeof val.codec.encode === "string") {
+            resolve();
+          } else {
+            resetAndSeedScramjetIdb().then(resolve);
+          }
+        };
+        getReq.onerror = () => {
+          db.close();
+          resetAndSeedScramjetIdb().then(resolve);
+        };
+      };
+      req.onerror = () => resetAndSeedScramjetIdb().then(resolve);
+    } catch (_) {
+      resolve();
+    }
+  });
 }
 
 const SCRAMJET_CDN_BASE = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@1.1.0/dist/";
@@ -136,7 +221,12 @@ self.addEventListener("install", () => {
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    (async () => {
+      await resetAndSeedScramjetIdb();
+      await self.clients.claim();
+    })()
+  );
 });
 
 self.addEventListener("fetch", (event) => {
@@ -191,30 +281,8 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       (async () => {
         try {
+          await ensureScramjetIdbConfig();
           await scramjet.loadConfig();
-
-          const loadedCfg =
-            self.__scramjet$config && typeof self.__scramjet$config === "object"
-              ? self.__scramjet$config
-              : scramjet.config && typeof scramjet.config === "object"
-              ? scramjet.config
-              : {};
-
-          const mergedCfg = {
-            ...DEFAULT_SCRAMJET_CONFIG,
-            ...loadedCfg,
-            prefix: loadedCfg.prefix || "/scramjet/",
-            files: { ...DEFAULT_SCRAMJET_CONFIG.files, ...(loadedCfg.files || {}) },
-            flags: { ...DEFAULT_SCRAMJET_CONFIG.flags, ...(loadedCfg.flags || {}) },
-            siteFlags: { ...(loadedCfg.siteFlags || {}) },
-            codec:
-              loadedCfg.codec && typeof loadedCfg.codec.encode === "function"
-                ? loadedCfg.codec
-                : DEFAULT_SCRAMJET_CONFIG.codec,
-          };
-
-          self.__scramjet$config = mergedCfg;
-          scramjet.config = mergedCfg;
 
           if (scramjet.route(event)) {
             return await scramjet.fetch(event);
