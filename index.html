@@ -1456,6 +1456,7 @@
 
     let __bareMuxConn = null;
     let __lastTransportKey = '';
+    let __scramjetController = null;
 
     async function ensureProxyPipelineReady(onStatus) {
       if (!('serviceWorker' in navigator)) {
@@ -1466,7 +1467,6 @@
       await navigator.serviceWorker.register('/sw.js', { scope: '/' });
       const reg = await navigator.serviceWorker.ready;
 
-      // Ensure the page is controlled by the Service Worker so iframe /uv/service/ requests are intercepted
       if (!navigator.serviceWorker.controller && reg.active) {
         await new Promise((resolve) => {
           const timeout = setTimeout(resolve, 1500);
@@ -1477,7 +1477,7 @@
         });
       }
 
-      if (onStatus) onStatus(`Initializing ${state.transportBackend.toUpperCase()} over ${state.wispUrl}...`);
+      if (onStatus) onStatus('connecting', `Initializing ${state.transportBackend.toUpperCase()} over ${state.wispUrl}...`);
       if (!window.BareMux) {
         await loadScriptOnce('/baremux/index.js');
       }
@@ -1499,13 +1499,37 @@
         __lastTransportKey = transportKey;
       }
 
+      if (state.browserMode === 'scramjet') {
+        if (onStatus) onStatus('connecting', 'Loading Scramjet v2 runtime...');
+        await loadScriptOnce('/scramjet/scramjet.all.js');
+        if (!__scramjetController) {
+          if (typeof window.$scramjetLoadController !== 'function') {
+            throw new Error('Scramjet v2 controller failed to load. Switch to Ultraviolet v3 in Settings if needed.');
+          }
+          const { ScramjetController } = window.$scramjetLoadController();
+          __scramjetController = new ScramjetController({
+            files: {
+              wasm: '/scramjet/scramjet.wasm.wasm',
+              all: '/scramjet/scramjet.all.js',
+              sync: '/scramjet/scramjet.sync.js',
+            },
+            prefix: '/scramjet/',
+          });
+          await __scramjetController.init();
+        }
+      }
+
       if (onStatus) {
-        onStatus('connected', `Connected to ${state.wispUrl} via ${state.transportBackend}`);
+        const engineName = state.browserMode === 'scramjet' ? 'Scramjet v2' : 'Ultraviolet v3';
+        onStatus('connected', `${engineName} connected to ${state.wispUrl} via ${state.transportBackend}`);
       }
     }
 
     function getProxiedRoute(cleanUrl) {
       if (state.browserMode === 'direct') return cleanUrl;
+      if (state.browserMode === 'scramjet' && __scramjetController) {
+        return __scramjetController.encodeUrl(cleanUrl);
+      }
       return `/uv/service/${encodeXorScramjet(cleanUrl)}`;
     }
 
@@ -1523,9 +1547,8 @@
       const isOnion = hostname.endsWith('.onion');
       const torActive = (isOnion && state.torMode !== 'disabled') || state.torMode === 'everything';
       const isDirect = state.browserMode === 'direct';
-      const modeName = isDirect ? 'Direct Frame' : state.browserMode === 'scramjet' ? 'Scramjet / UV' : 'Ultraviolet v3';
+      const modeName = isDirect ? 'Direct Frame' : state.browserMode === 'scramjet' ? 'Scramjet v2' : 'Ultraviolet v3';
       const transportName = state.transportBackend === 'epoxy' ? 'Epoxy' : 'Libcurl';
-      const targetSrc = getProxiedRoute(cleanUrl);
 
       container.innerHTML = `
         <div class="w-full h-full flex flex-col">
@@ -1536,10 +1559,10 @@
               <span class="font-semibold text-white shrink-0">${modeName}</span>
               <span class="px-1.5 py-0.5 rounded bg-white/[0.06] font-mono text-slate-300 shrink-0">${transportName}</span>
               ${torActive ? `<span class="px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-500/30 font-mono text-purple-300 shrink-0">Tor Circuit</span>` : ''}
-              <span id="wisp-status-text" class="text-slate-400 truncate font-mono">${isDirect ? `Direct frame: ${escapeHtml(hostname)}` : `Starting proxy for ${escapeHtml(hostname)}...`}</span>
+              <span id="wisp-status-text" class="text-slate-400 truncate font-mono">${isDirect ? `Direct frame: ${escapeHtml(hostname)}` : `Starting ${modeName} for ${escapeHtml(hostname)}...`}</span>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
-              <button onclick="switchBrowserModeAndReload('${isDirect ? 'ultraviolet' : 'direct'}', '${escapeHtml(cleanUrl)}')"
+              <button onclick="switchBrowserModeAndReload('${isDirect ? 'scramjet' : 'direct'}', '${escapeHtml(cleanUrl)}')"
                 class="px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 border border-white/10 transition flex items-center gap-1">
                 <i data-lucide="repeat" class="w-3 h-3 accent-text"></i>
                 <span>${isDirect ? 'Use Proxy' : 'Direct Frame'}</span>
@@ -1567,7 +1590,7 @@
                     <div class="w-10 h-10 rounded-2xl metallic-panel flex items-center justify-center">
                       <span class="w-3 h-3 rounded-full accent-bg animate-ping"></span>
                     </div>
-                    <div class="text-sm font-semibold text-white">Routing ${escapeHtml(hostname)} through ${transportName}...</div>
+                    <div class="text-sm font-semibold text-white">Routing ${escapeHtml(hostname)} via ${modeName} + ${transportName}...</div>
                     <div id="proxy-loading-detail" class="text-xs font-mono text-slate-400">Initializing Service Worker & Wisp socket</div>
                   </div>
                 `
@@ -1594,6 +1617,7 @@
         .then(() => {
           const stage = document.getElementById('web-viewport-stage');
           if (!stage) return;
+          const targetSrc = getProxiedRoute(cleanUrl);
           stage.innerHTML = `<iframe src="${escapeHtml(targetSrc)}" class="w-full h-full border-0 bg-white"></iframe>`;
         })
         .catch((err) => {
@@ -1607,7 +1631,7 @@
                 <p class="text-xs text-slate-300 font-mono">${escapeHtml(err.message || 'Unable to start proxy transport.')}</p>
                 <div class="flex justify-center gap-2">
                   <button onclick="renderActiveTabContent()" class="px-4 py-2 rounded-xl accent-bg text-slate-950 font-semibold text-xs">Retry</button>
-                  <button onclick="openExternalDirect('${escapeHtml(cleanUrl)}')" class="px-4 py-2 rounded-xl bg-white/10 text-white text-xs">Open Direct Tab</button>
+                  <button onclick="switchBrowserModeAndReload('ultraviolet', '${escapeHtml(cleanUrl)}')" class="px-4 py-2 rounded-xl bg-white/10 text-white text-xs">Try Ultraviolet v3</button>
                 </div>
               </div>
             </div>
@@ -1629,15 +1653,15 @@
     }
 
     async function openStealthPopup(url) {
-      const targetUrl = state.browserMode === 'direct'
-        ? url
-        : `${window.location.origin}${getProxiedRoute(url)}`;
-
       if (state.browserMode !== 'direct') {
         try {
           await ensureProxyPipelineReady();
         } catch (_) {}
       }
+
+      const targetUrl = state.browserMode === 'direct'
+        ? url
+        : `${window.location.origin}${getProxiedRoute(url)}`;
 
       if (state.privacy.aboutBlankCloak) {
         const win = window.open('about:blank', '_blank', 'width=1280,height=800,menubar=no,toolbar=no,location=no,status=no');
