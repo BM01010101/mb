@@ -2,26 +2,31 @@ const CDN_MAPPINGS = [
   {
     prefix: "/uv/",
     upstreams: [
-      "https://cdn.jsdelivr.net/npm/@titaniumnetwork-dev/ultraviolet/dist/",
+      "https://cdn.jsdelivr.net/npm/@titaniumnetwork-dev/ultraviolet@3.2.10/dist/",
     ],
   },
   {
     prefix: "/scramjet/",
     upstreams: [
-      "https://cdn.jsdelivr.net/npm/@petezah-games/scramjet/dist/",
-      "https://cdn.jsdelivr.net/gh/Destroyed12121/Staticsj@main/JS/",
+      "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@1.1.0/dist/",
     ],
   },
   {
     prefix: "/baremux/",
     upstreams: [
-      "https://cdn.jsdelivr.net/npm/@mercuryworkshop/bare-mux/dist/",
+      "https://cdn.jsdelivr.net/npm/@mercuryworkshop/bare-mux@2.1.9/dist/",
     ],
   },
   {
     prefix: "/libcurl/",
     upstreams: [
-      "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcurl-transport/dist/",
+      "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcurl-transport@1/dist/",
+    ],
+  },
+  {
+    prefix: "/epoxy/",
+    upstreams: [
+      "https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-transport@2/dist/",
     ],
   },
 ];
@@ -34,6 +39,9 @@ function applyProxyHeaders(pathname, originalHeaders) {
   } else if (pathname.endsWith(".wasm")) {
     headers.set("Content-Type", "application/wasm");
   }
+  if (pathname === "/sw.js") {
+    headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
+  }
   return headers;
 }
 
@@ -42,16 +50,24 @@ export default {
     const url = new URL(request.url);
     let response = await env.ASSETS.fetch(request);
 
-    // Automatically serve missing proxy engine files from the CDN under your own origin
     if (response.status === 404) {
-      const match = CDN_MAPPINGS.find((m) => url.pathname.startsWith(m.prefix));
-      if (match) {
-        const relativePath = url.pathname.slice(match.prefix.length);
-        for (const base of match.upstreams) {
-          const cdnResponse = await fetch(base + relativePath);
-          if (cdnResponse.ok) {
-            response = cdnResponse;
-            break;
+      if (url.pathname === "/libcurl.wasm") {
+        const wasmRes = await fetch(
+          "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcurl-transport@1/dist/libcurl.wasm"
+        );
+        if (wasmRes.ok) {
+          response = wasmRes;
+        }
+      } else {
+        const match = CDN_MAPPINGS.find((m) => url.pathname.startsWith(m.prefix));
+        if (match) {
+          const relativePath = url.pathname.slice(match.prefix.length);
+          for (const base of match.upstreams) {
+            const cdnResponse = await fetch(base + relativePath);
+            if (cdnResponse.ok) {
+              response = cdnResponse;
+              break;
+            }
           }
         }
       }
