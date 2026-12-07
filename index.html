@@ -1439,31 +1439,71 @@
       );
     }
 
-    function probeWispSocket(wispUrl, onStatus) {
-      if (!wispUrl || (!wispUrl.startsWith('ws://') && !wispUrl.startsWith('wss://'))) {
-        onStatus('invalid', 'Invalid Wisp WebSocket URL');
-        return;
-      }
-      onStatus('connecting', `Handshaking ${state.transportBackend.toUpperCase()} over ${wispUrl}...`);
-      try {
-        const ws = new WebSocket(wispUrl);
-        const timer = setTimeout(() => {
-          try { ws.close(); } catch (_) {}
-          onStatus('unreachable', `Wisp endpoint ${wispUrl} timed out in sandbox`);
-        }, 3200);
+    function loadScriptOnce(src) {
+      return new Promise((resolve, reject) => {
+        if (document.querySelector(`script[data-proxy-src="${src}"]`)) {
+          resolve();
+          return;
+        }
+        const s = document.createElement('script');
+        s.src = src;
+        s.dataset.proxySrc = src;
+        s.onload = () => resolve();
+        s.onerror = () => reject(new Error(`Failed to load ${src}`));
+        document.head.appendChild(s);
+      });
+    }
 
-        ws.onopen = () => {
-          clearTimeout(timer);
-          onStatus('connected', `Connected to ${wispUrl} via ${state.transportBackend}`);
-          try { ws.close(); } catch (_) {}
-        };
-        ws.onerror = () => {
-          clearTimeout(timer);
-          onStatus('unreachable', `Sandbox blocked or endpoint offline (${wispUrl})`);
-        };
-      } catch (err) {
-        onStatus('unreachable', err.message || 'WebSocket blocked by sandbox CSP');
+    let __bareMuxConn = null;
+    let __lastTransportKey = '';
+
+    async function ensureProxyPipelineReady(onStatus) {
+      if (!('serviceWorker' in navigator)) {
+        throw new Error('Service Workers are not supported in this browser context.');
       }
+
+      if (onStatus) onStatus('connecting', 'Registering Service Worker (/sw.js)...');
+      await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      const reg = await navigator.serviceWorker.ready;
+
+      // Ensure the page is controlled by the Service Worker so iframe /uv/service/ requests are intercepted
+      if (!navigator.serviceWorker.controller && reg.active) {
+        await new Promise((resolve) => {
+          const timeout = setTimeout(resolve, 1500);
+          navigator.serviceWorker.addEventListener('controllerchange', () => {
+            clearTimeout(timeout);
+            resolve();
+          }, { once: true });
+        });
+      }
+
+      if (onStatus) onStatus(`Initializing ${state.transportBackend.toUpperCase()} over ${state.wispUrl}...`);
+      if (!window.BareMux) {
+        await loadScriptOnce('/baremux/index.js');
+      }
+
+      if (!__bareMuxConn && window.BareMux && window.BareMux.BareMuxConnection) {
+        __bareMuxConn = new window.BareMux.BareMuxConnection('/baremux/worker.js');
+      }
+
+      const transportModule = state.transportBackend === 'epoxy'
+        ? '/epoxy/index.mjs'
+        : '/libcurl/index.mjs';
+      const transportKey = `${transportModule}|${state.wispUrl}`;
+
+      if (__bareMuxConn && __lastTransportKey !== transportKey) {
+        await __bareMuxConn.setTransport(transportModule, [{ websocket: state.wispUrl }]);
+        __lastTransportKey = transportKey;
+      }
+
+      if (onStatus) {
+        onStatus('connected', `Connected to ${state.wispUrl} via ${state.transportBackend}`);
+      }
+    }
+
+    function getProxiedRoute(cleanUrl) {
+      if (state.browserMode === 'direct') return cleanUrl;
+      return `/uv/service/${encodeXorScramjet(cleanUrl)}`;
     }
 
     function renderWebFrameView(container, rawUrl) {
@@ -1479,26 +1519,28 @@
       const hostname = parsedUrl.hostname.toLowerCase();
       const isOnion = hostname.endsWith('.onion');
       const torActive = (isOnion && state.torMode !== 'disabled') || state.torMode === 'everything';
-      const modeName = state.browserMode === 'scramjet' ? 'Scramjet v2' : state.browserMode === 'ultraviolet' ? 'Ultraviolet v3' : 'Direct Frame';
+      const isDirect = state.browserMode === 'direct';
+      const modeName = isDirect ? 'Direct Frame' : state.browserMode === 'scramjet' ? 'Scramjet / UV' : 'Ultraviolet v3';
       const transportName = state.transportBackend === 'epoxy' ? 'Epoxy' : 'Libcurl';
-      const encodedRoute = state.browserMode === 'scramjet'
-        ? `/scramjet/${encodeXorScramjet(cleanUrl)}`
-        : state.browserMode === 'ultraviolet'
-        ? `/uv/service/${encodeXorScramjet(cleanUrl)}`
-        : cleanUrl;
+      const targetSrc = getProxiedRoute(cleanUrl);
 
       container.innerHTML = `
         <div class="w-full h-full flex flex-col">
           <!-- Active Transport & Wisp Pipeline Header -->
           <div class="px-3 py-1.5 bg-[var(--bg-surface)] border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
             <div class="flex items-center gap-2 min-w-0">
-              <span id="wisp-status-dot" class="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0"></span>
+              <span id="wisp-status-dot" class="w-2 h-2 rounded-full ${isDirect ? 'bg-sky-400' : 'bg-amber-400 animate-pulse'} shrink-0"></span>
               <span class="font-semibold text-white shrink-0">${modeName}</span>
               <span class="px-1.5 py-0.5 rounded bg-white/[0.06] font-mono text-slate-300 shrink-0">${transportName}</span>
               ${torActive ? `<span class="px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-500/30 font-mono text-purple-300 shrink-0">Tor Circuit</span>` : ''}
-              <span id="wisp-status-text" class="text-slate-400 truncate font-mono">Initializing ${escapeHtml(state.wispUrl)}...</span>
+              <span id="wisp-status-text" class="text-slate-400 truncate font-mono">${isDirect ? `Direct frame: ${escapeHtml(hostname)}` : `Starting proxy for ${escapeHtml(hostname)}...`}</span>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
+              <button onclick="switchBrowserModeAndReload('${isDirect ? 'ultraviolet' : 'direct'}', '${escapeHtml(cleanUrl)}')"
+                class="px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 border border-white/10 transition flex items-center gap-1">
+                <i data-lucide="repeat" class="w-3 h-3 accent-text"></i>
+                <span>${isDirect ? 'Use Proxy' : 'Direct Frame'}</span>
+              </button>
               <button onclick="openStealthPopup('${escapeHtml(cleanUrl)}')"
                 class="px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 border border-white/10 transition flex items-center gap-1">
                 <i data-lucide="app-window" class="w-3 h-3 accent-text"></i>
@@ -1515,56 +1557,15 @@
           <!-- Viewport Body -->
           <div id="web-viewport-stage" class="flex-1 relative overflow-hidden bg-[var(--bg-base)]">
             ${
-              state.browserMode === 'direct'
+              isDirect
                 ? `<iframe src="${escapeHtml(cleanUrl)}" class="w-full h-full border-0 bg-white" sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>`
                 : `
-                  <div class="w-full h-full flex items-center justify-center p-4 sm:p-8 overflow-y-auto">
-                    <div class="max-w-xl w-full metallic-card rounded-2xl p-6 sm:p-8 border border-white/15 shadow-2xl animate-slide-up">
-                      <div class="flex items-center justify-between mb-4">
-                        <div class="flex items-center gap-2.5">
-                          <div class="w-10 h-10 rounded-xl bg-white/[0.05] border border-white/10 flex items-center justify-center">
-                            <i data-lucide="radio" class="w-5 h-5 accent-text"></i>
-                          </div>
-                          <div>
-                            <h2 class="text-sm sm:text-base font-bold text-white">${escapeHtml(hostname)}</h2>
-                            <p class="text-[11px] font-mono text-slate-400">${escapeHtml(encodedRoute)}</p>
-                          </div>
-                        </div>
-                        <span id="wisp-pill-badge" class="px-2.5 py-1 rounded-full text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                          Checking Wisp...
-                        </span>
-                      </div>
-
-                      <div class="p-3.5 rounded-xl bg-[var(--bg-base)] border border-white/10 font-mono text-[11px] text-slate-300 space-y-1.5 mb-5">
-                        <div class="flex justify-between"><span class="text-slate-500">Browser Engine:</span><span>${modeName}</span></div>
-                        <div class="flex justify-between"><span class="text-slate-500">Transport Backend:</span><span>${transportName}</span></div>
-                        <div class="flex justify-between"><span class="text-slate-500">Wisp Multiplexer:</span><span class="truncate max-w-[230px]">${escapeHtml(state.wispUrl)}</span></div>
-                        <div class="flex justify-between"><span class="text-slate-500">Tor Routing:</span><span>${torActive ? 'Active (.onion / All)' : 'Bypassed (Fast)'}</span></div>
-                        <div class="flex justify-between"><span class="text-slate-500">Tab Mask & Panic:</span><span>${escapeHtml(CLOAK_PRESETS[state.cloakPreset]?.label || 'Google')} · [${escapeHtml(state.panicKey)}]</span></div>
-                      </div>
-
-                      <p id="wisp-diagnostic-msg" class="text-xs text-slate-400 leading-relaxed mb-5">
-                        Connecting to <span class="font-mono text-slate-200">${escapeHtml(state.wispUrl)}</span> via <span class="font-mono text-slate-200">${transportName}</span>. Note: Because this single-file workspace runs without a Service Worker registration on this origin, you can also launch the target immediately in an <span class="font-mono text-emerald-300">about:blank</span> cloaked frame or direct tab below.
-                      </p>
-
-                      <div class="flex flex-col sm:flex-row items-center gap-3">
-                        <button onclick="openStealthPopup('${escapeHtml(cleanUrl)}')"
-                          class="w-full sm:flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold accent-bg text-slate-950 hover:opacity-90 transition shadow-lg">
-                          <i data-lucide="app-window" class="w-4 h-4"></i>
-                          <span>Launch in about:blank Cloak</span>
-                        </button>
-                        <button onclick="openExternalDirect('${escapeHtml(cleanUrl)}')"
-                          class="w-full sm:flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] text-white border border-white/15 transition">
-                          <i data-lucide="external-link" class="w-4 h-4 accent-text"></i>
-                          <span>Open in New Tab</span>
-                        </button>
-                        <button onclick="switchBrowserModeAndReload('direct', '${escapeHtml(cleanUrl)}')"
-                          class="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-medium bg-white/[0.04] hover:bg-white/[0.1] text-slate-300 border border-white/10 transition" title="Attempt inline iframe load">
-                          <i data-lucide="frame" class="w-4 h-4"></i>
-                          <span>Try Inline</span>
-                        </button>
-                      </div>
+                  <div id="proxy-loading-overlay" class="w-full h-full flex flex-col items-center justify-center gap-3 p-6 text-center">
+                    <div class="w-10 h-10 rounded-2xl metallic-panel flex items-center justify-center">
+                      <span class="w-3 h-3 rounded-full accent-bg animate-ping"></span>
                     </div>
+                    <div class="text-sm font-semibold text-white">Routing ${escapeHtml(hostname)} through ${transportName}...</div>
+                    <div id="proxy-loading-detail" class="text-xs font-mono text-slate-400">Initializing Service Worker & Wisp socket</div>
                   </div>
                 `
             }
@@ -1572,27 +1573,49 @@
         </div>
       `;
 
-      probeWispSocket(state.wispUrl, (status, msg) => {
+      if (isDirect) return;
+
+      const updateStatus = (status, msg) => {
         const dot = document.getElementById('wisp-status-dot');
         const text = document.getElementById('wisp-status-text');
-        const pill = document.getElementById('wisp-pill-badge');
+        const detail = document.getElementById('proxy-loading-detail');
         if (text) text.textContent = msg;
+        if (detail) detail.textContent = msg;
         if (dot) {
           dot.classList.remove('bg-amber-400', 'bg-emerald-400', 'bg-rose-400', 'animate-pulse');
-          dot.classList.add(status === 'connected' ? 'bg-emerald-400' : 'bg-rose-400');
+          dot.classList.add(status === 'connected' ? 'bg-emerald-400' : status === 'connecting' ? 'bg-amber-400' : 'bg-rose-400');
         }
-        if (pill) {
-          pill.className = status === 'connected'
-            ? 'px-2.5 py-1 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-            : 'px-2.5 py-1 rounded-full text-[10px] font-mono bg-rose-500/15 text-rose-300 border border-rose-500/30';
-          pill.textContent = status === 'connected' ? 'Wisp Online' : 'Sandbox / Offline';
-        }
-      });
+      };
+
+      ensureProxyPipelineReady(updateStatus)
+        .then(() => {
+          const stage = document.getElementById('web-viewport-stage');
+          if (!stage) return;
+          stage.innerHTML = `<iframe src="${escapeHtml(targetSrc)}" class="w-full h-full border-0 bg-white"></iframe>`;
+        })
+        .catch((err) => {
+          updateStatus('error', err.message || 'Proxy initialization failed');
+          const stage = document.getElementById('web-viewport-stage');
+          if (!stage) return;
+          stage.innerHTML = `
+            <div class="w-full h-full flex items-center justify-center p-6">
+              <div class="max-w-md w-full metallic-panel rounded-2xl p-6 text-center space-y-4">
+                <div class="text-sm font-bold text-rose-300">Proxy Service Worker Error</div>
+                <p class="text-xs text-slate-300 font-mono">${escapeHtml(err.message || 'Unable to start proxy transport.')}</p>
+                <div class="flex justify-center gap-2">
+                  <button onclick="renderActiveTabContent()" class="px-4 py-2 rounded-xl accent-bg text-slate-950 font-semibold text-xs">Retry</button>
+                  <button onclick="openExternalDirect('${escapeHtml(cleanUrl)}')" class="px-4 py-2 rounded-xl bg-white/10 text-white text-xs">Open Direct Tab</button>
+                </div>
+              </div>
+            </div>
+          `;
+        });
     }
 
     function switchBrowserModeAndReload(mode, url) {
       state.browserMode = mode;
       saveState();
+      updateFooterStatusBadges();
       renderActiveTabContent();
       showToast(`Switched Browser Mode to ${mode}`);
     }
@@ -1602,7 +1625,17 @@
       showToast('Opened in a new browser tab');
     }
 
-    function openStealthPopup(url) {
+    async function openStealthPopup(url) {
+      const targetUrl = state.browserMode === 'direct'
+        ? url
+        : `${window.location.origin}${getProxiedRoute(url)}`;
+
+      if (state.browserMode !== 'direct') {
+        try {
+          await ensureProxyPipelineReady();
+        } catch (_) {}
+      }
+
       if (state.privacy.aboutBlankCloak) {
         const win = window.open('about:blank', '_blank', 'width=1280,height=800,menubar=no,toolbar=no,location=no,status=no');
         if (win) {
@@ -1617,7 +1650,7 @@
           win.document.body.style.margin = '0';
           win.document.body.style.background = '#0b0d11';
           const iframe = win.document.createElement('iframe');
-          iframe.src = url;
+          iframe.src = targetUrl;
           iframe.style.width = '100vw';
           iframe.style.height = '100vh';
           iframe.style.border = 'none';
@@ -1627,7 +1660,7 @@
         }
       }
       const popup = window.open(
-        url,
+        targetUrl,
         '_blank',
         'width=1280,height=800,menubar=no,toolbar=no,location=no,status=no,resizable=yes,scrollbars=yes'
       );
