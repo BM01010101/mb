@@ -1,5 +1,8 @@
-/* Service Worker for Metallic STEM Workspace (Ultraviolet v3 + BareMux + Libcurl/Epoxy) */
-importScripts("https://cdn.jsdelivr.net/npm/@titaniumnetwork-dev/ultraviolet@3.2.10/dist/uv.bundle.js");
+/* Service Worker for Metallic STEM Workspace (Scramjet v2 + Ultraviolet v3 + BareMux + Libcurl/Epoxy) */
+importScripts(
+  "https://cdn.jsdelivr.net/npm/@titaniumnetwork-dev/ultraviolet@3.2.10/dist/uv.bundle.js",
+  "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2/dist/scramjet.all.js"
+);
 
 const UV_CONFIG_CODE = `self.__uv$config = {
   prefix: "/uv/service/",
@@ -27,6 +30,26 @@ importScripts("https://cdn.jsdelivr.net/npm/@titaniumnetwork-dev/ultraviolet@3.2
 
 const uv = new UVServiceWorker();
 
+let scramjet = null;
+try {
+  if (typeof $scramjetLoadWorker === "function") {
+    const { ScramjetServiceWorker } = $scramjetLoadWorker();
+    scramjet = new ScramjetServiceWorker();
+  }
+} catch (err) {
+  console.error("Scramjet worker init failed:", err);
+}
+
+const SCRAMJET_CDN_BASE = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2/dist/";
+const SCRAMJET_STATIC_FILES = new Set([
+  "/scramjet/scramjet.all.js",
+  "/scramjet/scramjet.wasm.wasm",
+  "/scramjet/scramjet.sync.js",
+  "/scramjet/scramjet.worker.js",
+  "/scramjet/scramjet.client.js",
+  "/scramjet/scramjet.shared.js",
+]);
+
 const CDN_ROUTES = [
   {
     prefix: "/uv/",
@@ -46,6 +69,22 @@ const CDN_ROUTES = [
   },
 ];
 
+function proxyCdnAsset(targetUrl, pathname) {
+  return fetch(targetUrl).then((res) => {
+    const headers = new Headers(res.headers);
+    if (pathname.endsWith(".js") || pathname.endsWith(".mjs")) {
+      headers.set("Content-Type", "application/javascript; charset=utf-8");
+    } else if (pathname.endsWith(".wasm")) {
+      headers.set("Content-Type", "application/wasm");
+    }
+    return new Response(res.body, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  });
+}
+
 self.addEventListener("install", () => {
   self.skipWaiting();
 });
@@ -56,11 +95,6 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-
-  if (uv.route(event)) {
-    event.respondWith(uv.fetch(event));
-    return;
-  }
 
   if (url.origin === self.location.origin) {
     if (url.pathname === "/uv/uv.config.js") {
@@ -73,24 +107,36 @@ self.addEventListener("fetch", (event) => {
       return;
     }
 
+    if (SCRAMJET_STATIC_FILES.has(url.pathname)) {
+      const rel = url.pathname.slice("/scramjet/".length);
+      event.respondWith(proxyCdnAsset(SCRAMJET_CDN_BASE + rel, url.pathname));
+      return;
+    }
+  }
+
+  if (uv.route(event)) {
+    event.respondWith(uv.fetch(event));
+    return;
+  }
+
+  if (scramjet && url.origin === self.location.origin && url.pathname.startsWith("/scramjet/")) {
+    event.respondWith(
+      (async () => {
+        await scramjet.loadConfig();
+        if (scramjet.route(event)) {
+          return scramjet.fetch(event);
+        }
+        return fetch(event.request);
+      })()
+    );
+    return;
+  }
+
+  if (url.origin === self.location.origin) {
     const match = CDN_ROUTES.find((r) => url.pathname.startsWith(r.prefix));
     if (match) {
       const rel = url.pathname.slice(match.prefix.length);
-      event.respondWith(
-        fetch(match.base + rel).then((res) => {
-          const headers = new Headers(res.headers);
-          if (url.pathname.endsWith(".js") || url.pathname.endsWith(".mjs")) {
-            headers.set("Content-Type", "application/javascript; charset=utf-8");
-          } else if (url.pathname.endsWith(".wasm")) {
-            headers.set("Content-Type", "application/wasm");
-          }
-          return new Response(res.body, {
-            status: res.status,
-            statusText: res.statusText,
-            headers,
-          });
-        })
-      );
+      event.respondWith(proxyCdnAsset(match.base + rel, url.pathname));
       return;
     }
   }
