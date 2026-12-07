@@ -26,6 +26,15 @@ self.__uv$config = {
   sw: "/uv/uv.sw.js",
 };
 
+self.__scramjet$config = {
+  prefix: "/scramjet/",
+  files: {
+    wasm: "/scramjet/scramjet.wasm.wasm",
+    all: "/scramjet/scramjet.all.js",
+    sync: "/scramjet/scramjet.sync.js",
+  },
+};
+
 importScripts("https://cdn.jsdelivr.net/npm/@titaniumnetwork-dev/ultraviolet@3.2.10/dist/uv.sw.js");
 
 const uv = new UVServiceWorker();
@@ -146,6 +155,12 @@ self.addEventListener("fetch", (event) => {
       (async () => {
         try {
           await scramjet.loadConfig();
+          if (scramjet.config) {
+            self.__scramjet$config = { ...self.__scramjet$config, ...scramjet.config };
+          } else {
+            scramjet.config = self.__scramjet$config;
+          }
+
           if (scramjet.route(event)) {
             return await scramjet.fetch(event);
           }
