@@ -122,11 +122,18 @@ self.addEventListener("fetch", (event) => {
   if (scramjet && url.origin === self.location.origin && url.pathname.startsWith("/scramjet/")) {
     event.respondWith(
       (async () => {
-        await scramjet.loadConfig();
-        if (scramjet.route(event)) {
-          return scramjet.fetch(event);
+        try {
+          await scramjet.loadConfig();
+          if (scramjet.route(event)) {
+            return await scramjet.fetch(event);
+          }
+          return await fetch(event.request);
+        } catch (err) {
+          return new Response(
+            `<!DOCTYPE html><html><body style="background:#0b0d11;color:#f87171;font-family:monospace;padding:24px;"><h3>Scramjet v2 Worker Error</h3><pre style="white-space:pre-wrap;color:#e2e8f0;">${String(err && err.stack ? err.stack : err)}</pre></body></html>`,
+            { status: 500, headers: { "Content-Type": "text/html; charset=utf-8" } }
+          );
         }
-        return fetch(event.request);
       })()
     );
     return;
