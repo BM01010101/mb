@@ -672,7 +672,7 @@
     }
 
     function updateFooterStatusBadges() {
-      const modeLabel = state.browserMode === 'scramjet' ? 'Scramjet v2' : state.browserMode === 'ultraviolet' ? 'Ultraviolet' : 'Direct Frame';
+      const modeLabel = state.browserMode === 'scramjet' ? 'Scramjet v1.1.0' : state.browserMode === 'ultraviolet' ? 'Ultraviolet v3' : 'Direct Frame';
       const transportLabel = state.transportBackend === 'epoxy' ? 'Epoxy' : 'Libcurl';
       const badge = document.getElementById('footer-transport-badge');
       if (badge) badge.textContent = `${modeLabel} · ${transportLabel} (${state.wispUrl})`;
@@ -823,7 +823,7 @@
     }
 
     function renderNewTabView(container) {
-      const modeLabel = state.browserMode === 'scramjet' ? 'Scramjet v2' : state.browserMode === 'ultraviolet' ? 'Ultraviolet' : 'Direct Frame';
+      const modeLabel = state.browserMode === 'scramjet' ? 'Scramjet v1.1.0' : state.browserMode === 'ultraviolet' ? 'Ultraviolet v3' : 'Direct Frame';
       const transportLabel = state.transportBackend === 'epoxy' ? 'Epoxy' : 'Libcurl';
       container.innerHTML = `
         <div class="min-h-full flex flex-col items-center justify-center px-4 py-10 max-w-5xl mx-auto animate-slide-up">
@@ -1455,7 +1455,6 @@
     }
 
     let __bareMuxConn = null;
-    let __lastTransportKey = '';
     let __scramjetController = null;
 
     async function ensureProxyPipelineReady(onStatus) {
@@ -1464,8 +1463,12 @@
       }
 
       if (onStatus) onStatus('connecting', 'Registering Service Worker (/sw.js)...');
-      await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-      const reg = await navigator.serviceWorker.ready;
+      const reg = await navigator.serviceWorker.register('/sw.js', {
+        scope: '/',
+        updateViaCache: 'none',
+      });
+      await reg.update().catch(() => {});
+      await navigator.serviceWorker.ready;
 
       if (!navigator.serviceWorker.controller && reg.active) {
         await new Promise((resolve) => {
@@ -1489,14 +1492,15 @@
       const transportModule = state.transportBackend === 'epoxy'
         ? '/epoxy/index.mjs'
         : '/libcurl/index.mjs';
-      const transportKey = `${transportModule}|${state.wispUrl}`;
 
-      if (__bareMuxConn && __lastTransportKey !== transportKey) {
+      if (__bareMuxConn) {
+        if (state.transportBackend === 'libcurl') {
+          await fetch('/libcurl/libcurl.wasm').catch(() => {});
+        }
         const transportOpts = state.transportBackend === 'epoxy'
           ? [{ wisp: state.wispUrl }]
-          : [{ websocket: state.wispUrl }];
+          : [{ websocket: state.wispUrl, wisp: state.wispUrl, wasm: '/libcurl/libcurl.wasm' }];
         await __bareMuxConn.setTransport(transportModule, transportOpts);
-        __lastTransportKey = transportKey;
       }
 
       if (state.browserMode === 'scramjet') {
@@ -1519,8 +1523,10 @@
         }
       }
 
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
       if (onStatus) {
-        const engineName = state.browserMode === 'scramjet' ? 'Scramjet v2' : 'Ultraviolet v3';
+        const engineName = state.browserMode === 'scramjet' ? 'Scramjet v1.1.0' : 'Ultraviolet v3';
         onStatus('connected', `${engineName} connected to ${state.wispUrl} via ${state.transportBackend}`);
       }
     }
@@ -1547,7 +1553,7 @@
       const isOnion = hostname.endsWith('.onion');
       const torActive = (isOnion && state.torMode !== 'disabled') || state.torMode === 'everything';
       const isDirect = state.browserMode === 'direct';
-      const modeName = isDirect ? 'Direct Frame' : state.browserMode === 'scramjet' ? 'Scramjet v2' : 'Ultraviolet v3';
+      const modeName = isDirect ? 'Direct Frame' : state.browserMode === 'scramjet' ? 'Scramjet v1.1.0' : 'Ultraviolet v3';
       const transportName = state.transportBackend === 'epoxy' ? 'Epoxy' : 'Libcurl';
 
       container.innerHTML = `
@@ -1765,7 +1771,7 @@
             <label class="block text-xs font-medium text-slate-300 mb-1.5">Browser Mode</label>
             <select onchange="updateBrowserMode(this.value)"
               class="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-base)] border border-white/10 text-xs sm:text-sm text-white focus:outline-none accent-ring">
-              <option value="scramjet" ${state.browserMode === 'scramjet' ? 'selected' : ''}>Scramjet v2 (Default)</option>
+              <option value="scramjet" ${state.browserMode === 'scramjet' ? 'selected' : ''}>Scramjet v1.1.0 (Default)</option>
               <option value="ultraviolet" ${state.browserMode === 'ultraviolet' ? 'selected' : ''}>Ultraviolet v3</option>
               <option value="direct" ${state.browserMode === 'direct' ? 'selected' : ''}>Direct Frame (Inline Iframe)</option>
             </select>
@@ -1800,7 +1806,7 @@
               </div>
               <input id="wisp-url-input" type="text" value="${escapeHtml(state.wispUrl)}"
                 onchange="updateWispUrl(this.value)"
-                placeholder="wss://wisp.metallic.eu.org/"
+                placeholder="wss://wisp-server-frdx.onrender.com/"
                 class="flex-1 px-3.5 py-2 rounded-xl bg-[var(--bg-base)] border border-white/10 text-xs sm:text-sm font-mono text-slate-200 focus:outline-none accent-ring" />
             </div>
           </div>
@@ -2034,7 +2040,7 @@
     }
 
     function updateWispUrl(url) {
-      state.wispUrl = url.trim() || 'wss://wisp.metallic.eu.org/';
+      state.wispUrl = url.trim() || 'wss://wisp-server-frdx.onrender.com/';
       saveState();
       updateFooterStatusBadges();
       showToast(`Wisp URL updated to ${state.wispUrl}`);
@@ -2108,7 +2114,7 @@
       {
         target: '#tour-settings-btn',
         title: 'Transport, Wisp & Tab Masking',
-        desc: 'Configure Scramjet v2, Libcurl/Epoxy over wss://wisp.metallic.eu.org/, Metallic theme swatches, and your AltGraph Panic Key.'
+        desc: 'Configure Scramjet, Libcurl/Epoxy over wss://wisp-server-frdx.onrender.com/, Metallic theme swatches, and your AltGraph Panic Key.'
       }
     ];
 
@@ -2413,7 +2419,6 @@
       }
     });
 
-    // Expose functions called from inline HTML event attributes
     Object.assign(window, {
       createNewTab, switchTab, closeTab, navigateActiveTab, navBack, navForward, navReload,
       toggleEngineMenu, setSearchEngine, handleOmniboxKey, handleOmniboxInput, clearOmnibox, submitOmnibox,
