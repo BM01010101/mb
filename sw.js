@@ -107,6 +107,16 @@ self.addEventListener("fetch", (event) => {
       return;
     }
 
+    if (url.pathname === "/libcurl.wasm") {
+      event.respondWith(
+        proxyCdnAsset(
+          "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcurl-transport@1/dist/libcurl.wasm",
+          url.pathname
+        )
+      );
+      return;
+    }
+
     if (SCRAMJET_STATIC_FILES.has(url.pathname)) {
       const rel = url.pathname.slice("/scramjet/".length);
       event.respondWith(proxyCdnAsset(SCRAMJET_CDN_BASE + rel, url.pathname));
@@ -115,7 +125,19 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (uv.route(event)) {
-    event.respondWith(uv.fetch(event));
+    event.respondWith(
+      (async () => {
+        try {
+          return await uv.fetch(event);
+        } catch (err) {
+          if (String(err).includes("wasm not loaded yet")) {
+            await new Promise((r) => setTimeout(r, 350));
+            return await uv.fetch(event);
+          }
+          throw err;
+        }
+      })()
+    );
     return;
   }
 
