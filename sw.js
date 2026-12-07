@@ -26,14 +26,50 @@ self.__uv$config = {
   sw: "/uv/uv.sw.js",
 };
 
-self.__scramjet$config = {
+const DEFAULT_SCRAMJET_CONFIG = {
   prefix: "/scramjet/",
   files: {
     wasm: "/scramjet/scramjet.wasm.wasm",
     all: "/scramjet/scramjet.all.js",
     sync: "/scramjet/scramjet.sync.js",
   },
+  flags: {
+    serviceworkers: true,
+    syncxhr: true,
+    strictRewrites: true,
+    rewriterLogs: false,
+    captureErrors: true,
+    cleanErrors: false,
+    scramitize: false,
+    sourcemaps: true,
+    destructureRewrites: false,
+    interceptDownloads: false,
+    allowInvalidJs: true,
+    allowFailedSyncV2: false,
+  },
+  siteFlags: {},
+  codec: {
+    encode: (url) => {
+      if (!url) return url;
+      return encodeURIComponent(
+        String(url)
+          .split("")
+          .map((ch, idx) => (idx % 2 ? String.fromCharCode(ch.charCodeAt(0) ^ 2) : ch))
+          .join("")
+      );
+    },
+    decode: (url) => {
+      if (!url) return url;
+      const decoded = decodeURIComponent(String(url));
+      return decoded
+        .split("")
+        .map((ch, idx) => (idx % 2 ? String.fromCharCode(ch.charCodeAt(0) ^ 2) : ch))
+        .join("");
+    },
+  },
 };
+
+self.__scramjet$config = DEFAULT_SCRAMJET_CONFIG;
 
 importScripts("https://cdn.jsdelivr.net/npm/@titaniumnetwork-dev/ultraviolet@3.2.10/dist/uv.sw.js");
 
@@ -44,6 +80,7 @@ try {
   if (typeof $scramjetLoadWorker === "function") {
     const { ScramjetServiceWorker } = $scramjetLoadWorker();
     scramjet = new ScramjetServiceWorker();
+    scramjet.config = DEFAULT_SCRAMJET_CONFIG;
   }
 } catch (err) {
   console.error("Scramjet worker init failed:", err);
@@ -155,11 +192,29 @@ self.addEventListener("fetch", (event) => {
       (async () => {
         try {
           await scramjet.loadConfig();
-          if (scramjet.config) {
-            self.__scramjet$config = { ...self.__scramjet$config, ...scramjet.config };
-          } else {
-            scramjet.config = self.__scramjet$config;
-          }
+
+          const loadedCfg =
+            self.__scramjet$config && typeof self.__scramjet$config === "object"
+              ? self.__scramjet$config
+              : scramjet.config && typeof scramjet.config === "object"
+              ? scramjet.config
+              : {};
+
+          const mergedCfg = {
+            ...DEFAULT_SCRAMJET_CONFIG,
+            ...loadedCfg,
+            prefix: loadedCfg.prefix || "/scramjet/",
+            files: { ...DEFAULT_SCRAMJET_CONFIG.files, ...(loadedCfg.files || {}) },
+            flags: { ...DEFAULT_SCRAMJET_CONFIG.flags, ...(loadedCfg.flags || {}) },
+            siteFlags: { ...(loadedCfg.siteFlags || {}) },
+            codec:
+              loadedCfg.codec && typeof loadedCfg.codec.encode === "function"
+                ? loadedCfg.codec
+                : DEFAULT_SCRAMJET_CONFIG.codec,
+          };
+
+          self.__scramjet$config = mergedCfg;
+          scramjet.config = mergedCfg;
 
           if (scramjet.route(event)) {
             return await scramjet.fetch(event);
