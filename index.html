@@ -1492,7 +1492,10 @@
       const transportKey = `${transportModule}|${state.wispUrl}`;
 
       if (__bareMuxConn && __lastTransportKey !== transportKey) {
-        await __bareMuxConn.setTransport(transportModule, [{ websocket: state.wispUrl }]);
+        const transportOpts = state.transportBackend === 'epoxy'
+          ? [{ wisp: state.wispUrl }]
+          : [{ websocket: state.wispUrl }];
+        await __bareMuxConn.setTransport(transportModule, transportOpts);
         __lastTransportKey = transportKey;
       }
 
